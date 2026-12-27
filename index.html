@@ -71,13 +71,26 @@
   .coord div{font-size:.6rem; color:var(--muted); text-align:center}
 
   /* fleet picker */
-  #fleet{margin-top:14px}
+  #fleet{display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-top:14px}
+  .rown{position:absolute; top:0; left:2px; font-size:.5rem; color:#9fc0e0; opacity:.8; pointer-events:none; z-index:2}
   .shipbtn{display:flex; justify-content:space-between; align-items:center; width:100%;
     background:var(--panel2); border:1px solid var(--border); color:var(--text); border-radius:8px;
-    padding:9px 12px; margin-top:6px; font-size:.9rem; font-weight:500}
+    padding:8px 10px; margin-top:0; font-size:.85rem; font-weight:500}
   .shipbtn.selected{border-color:var(--accent2); background:#1d3557}
   .shipbtn.done{opacity:.35}
   .shipbtn .dots{letter-spacing:2px; color:var(--accent2)}
+  /* drag & drop navi */
+  .overlays.interactive .ship-overlay{pointer-events:auto; touch-action:none; cursor:grab}
+  .overlays.interactive .ship-overlay:active{cursor:grabbing}
+  .ship-overlay.selected{outline:2px solid var(--accent2); outline-offset:2px; border-radius:6px}
+  .ship-overlay.dragging{z-index:60; opacity:.92; filter:drop-shadow(0 8px 12px rgba(0,0,0,.65))}
+  .ship-overlay.flash-invalid{animation:invalidBlink .32s ease-in-out 4}
+  @keyframes invalidBlink{
+    0%,100%{filter:none; outline-color:transparent}
+    50%{filter:brightness(1.7) sepia(1) saturate(9) hue-rotate(-50deg); outline:3px solid var(--hit); outline-offset:2px; border-radius:6px}
+  }
+  .cell.preview-ok{outline:2px solid var(--ok); background:radial-gradient(circle at 35% 28%, #1b5c3a 0%, #10422f 60%)}
+  .cell.preview-bad{outline:2px solid var(--hit); background:radial-gradient(circle at 35% 28%, #5c1d1d 0%, #361010 60%)}
   #status{width:100%; max-width:980px; text-align:center; margin:14px 0 4px; font-size:1.05rem;
     font-weight:700; color:var(--accent2); min-height:1.5em}
   #log{width:100%; max-width:980px; color:var(--muted); font-size:.8rem; text-align:center; min-height:1.2em; margin-bottom:8px}
@@ -187,8 +200,9 @@
     <div class="grid" id="myGrid"></div>
     <div id="fleet"></div>
     <div class="toolbar">
-      <button class="ghost" id="btnRotate">🔄 Ruota (orizzontale)</button>
-      <button class="ghost" id="btnResetPl">↩️ Azzera</button>
+      <button class="ghost" id="btnRotate">🔄 Ruota</button>
+      <button class="ghost" id="btnRandom">🎲 Casuale</button>
+      <button class="ghost" id="btnResetPl">↩️ Reset</button>
     </div>
     <button id="btnReady" disabled>PRONTO ✅</button>
   </div>
@@ -222,7 +236,7 @@ let myShips = [], myShots = {}, enemyShots = {};  // shots[idx] = 'hit'|'miss'
 let enemyFleet = null;                      // array di navi (decriptata) dell'avversario
 let enemyReady = false, myReadySent = false;
 let turn = null;                            // 'p1'|'p2' durante battle
-let placement = { sel:null, horiz:true, ships:[] };  // navi piazzate [{name,size,cells}]
+let placement = { selIdx:-1, ships:[] };  // navi piazzate [{name,size,horiz,cells}]
 let client = null, rematchSent = false, rematchFromEnemy = false, winner = null;
 
 /* ================== UTILS ================== */
@@ -360,7 +374,8 @@ function announceRoster(){ send({type:'roster', p1: me.name, p2: room.joined ? r
 function onMessage(m){
   if(m.from === me.slot) return;
   switch(m.type){
-    case 'join_req':                     // solo host
+    case 'join_req':                     // solo l'host gestisce le richieste di ingresso
+      if(!room.isHost) break;
       if(room.joined){
         if(m.name === room.joined) announceRoster();  // reconnect: riconferma roster
         else send({type:'reject'});
@@ -370,7 +385,8 @@ function onMessage(m){
       announceRoster();
       updateLobby();
       break;
-    case 'roster':                       // solo guest
+    case 'roster':                       // solo il guest gestisce il roster
+      if(room.isHost) break;
       if(m.p1 && !room.joined){
         room.joined = true;
         room.opponentName = m.p1;
@@ -424,93 +440,239 @@ function updateLobby(){
   }
 }
 
-/* ================== POSIZIONAMENTO ================== */
+/* ================== POSIZIONAMENTO (drag & drop touch-first) ================== */
+function initialLayout(){
+  // tutte le navi in acqua da subito, colonne a sinistra, valide (nessun contatto)
+  return [
+    {name:'Portaerei',    size:4, horiz:false, cells:[0,10,20,30]},
+    {name:'Incrociatore', size:3, horiz:false, cells:[2,12,22]},
+    {name:'Incrociatore', size:3, horiz:false, cells:[4,14,24]},
+    {name:'Sottomarino',  size:2, horiz:false, cells:[6,16]},
+    {name:'Sottomarino',  size:2, horiz:false, cells:[8,18]},
+    {name:'Sottomarino',  size:2, horiz:false, cells:[63,73]},
+  ];
+}
+function cellsFor(size, first, horiz){
+  const out = [];
+  for(let k=0;k<size;k++){
+    const c = horiz ? first+k : first+k*GRID;
+    if(c < 0 || c >= GRID*GRID) return null;
+    if(horiz && Math.floor(first/GRID) !== Math.floor(c/GRID)) return null;
+    out.push(c);
+  }
+  return out;
+}
+function canPlace(cells, selfIdx, shipsOverride){
+  if(!cells) return false;
+  const source = shipsOverride || placement.ships;
+  const others = [];
+  source.forEach((s,i) => { if(i !== selfIdx) others.push(...s.cells); });
+  for(const c of cells){
+    if(others.includes(c)) return false;   // sovrapposizione
+    const r = Math.floor(c/GRID), q = c%GRID;
+    for(const o of others){
+      if(Math.abs(Math.floor(o/GRID)-r) <= 1 && Math.abs((o%GRID)-q) <= 1) return false; // adiacenza
+    }
+  }
+  return true;
+}
+function randomLayout(){
+  for(let attempt=0; attempt<300; attempt++){
+    const ships = []; let ok = true;
+    for(const def of FLEET_DEF){
+      for(let n=0;n<def.qty && ok;n++){
+        let placed = false;
+        for(let t=0;t<400;t++){
+          const horiz = Math.random() < .5;
+          const cells = cellsFor(def.size, Math.floor(Math.random()*(GRID*GRID)), horiz);
+          if(cells && canPlace(cells, -1, ships)){
+            ships.push({name:def.name, size:def.size, horiz, cells});
+            placed = true; break;
+          }
+        }
+        if(!placed) ok = false;
+      }
+    }
+    if(ok) return ships;
+  }
+  return initialLayout();
+}
+
 function startPlacement(){
   show('game');
   // pulizia effetti/overlay (utile per la rivincita)
   ['myGrid','enGrid'].forEach(id => $(id).querySelectorAll('.overlays').forEach(l => l.remove()));
   $('myNameLbl').textContent = me.name;
   $('enNameLbl').textContent = room.opponentName;
-  $('btnReady').disabled = true;
+  $('btnReady').disabled = false;
   $('btnReady').textContent = 'PRONTO ✅';
+  $('btnRotate').disabled = false; $('btnResetPl').disabled = false; $('btnRandom').disabled = false;
   $('waitEnemy').style.display = '';
-  setStatus('Posiziona le tue navi — seleziona una nave e clicca la griglia');
-  log('Usa 🔄 Ruota per cambiare orientamento.');
-  buildFleetPicker();
+  setStatus('Trascina le navi per spostarle · tocca una nave per ruotarla');
+  log('💡 Oppure usa 🎲 Casuale per una disposizione pronta.');
+  placement.ships = initialLayout();
+  placement.selIdx = -1;
   renderMyGrid();
+  layerOf($('myGrid'),'ships').classList.add('interactive');
+  const layer = layerOf($('myGrid'),'ships');
+  if(!layer.dataset.pointerBound){
+    layer.dataset.pointerBound = '1';
+    layer.addEventListener('pointerdown', onShipPointerDown);
+  }
+  buildShipList();
   renderEnemyGrid();
 }
 
-function buildFleetPicker(){
+function buildShipList(){
   const fl = $('fleet'); fl.innerHTML = '';
-  FLEET_DEF.forEach(def => {
-    for(let n=0; n<def.qty; n++){
-      const b = document.createElement('button');
-      b.className = 'shipbtn';
-      b.dataset.key = def.name;
-      const dots = '■ '.repeat(def.size);
-      b.innerHTML = `<span>${def.name} <small style="color:var(--muted)">(${def.size})</small></span><span class="dots">${dots}</span>`;
-      b.onclick = () => {
-        if(b.classList.contains('done')) return;
-        placement.sel = {name: def.name, size: def.size, btn: b};
-        document.querySelectorAll('.shipbtn').forEach(x => x.classList.remove('selected'));
-        b.classList.add('selected');
-        setStatus(`Piazzamento: ${def.name} (${def.size}) — ${placement.horiz?'orizzontale':'verticale'}`);
-      };
-      fl.appendChild(b);
-    }
+  placement.ships.forEach((s, i) => {
+    const b = document.createElement('button');
+    b.className = 'shipbtn' + (i === placement.selIdx ? ' selected' : '');
+    const dots = '■ '.repeat(s.size);
+    b.innerHTML = `<span>${s.name}</span><span class="dots">${dots}</span>`;
+    b.onclick = () => {
+      placement.selIdx = i;
+      selectShipVisual(); buildShipList();
+      setStatus(`Selezionata: ${s.name} — tocca la nave per ruotarla o trascinala.`);
+    };
+    fl.appendChild(b);
   });
+}
+function selectShipVisual(){
+  document.querySelectorAll('#myGrid .ship-overlay').forEach(o =>
+    o.classList.toggle('selected', +o.dataset.idx === placement.selIdx));
+}
+
+/* --- drag & drop con Pointer Events (mouse + touch) --- */
+let drag = null;
+function onShipPointerDown(e){
+  if(phase !== 'placing' || drag) return;
+  const ov = e.target.closest('.ship-overlay');
+  if(!ov || ov.dataset.idx === undefined) return;
+  const idx = +ov.dataset.idx;
+  const ship = placement.ships[idx];
+  placement.selIdx = idx; selectShipVisual(); buildShipList();
+  const g = $('myGrid');
+  const gr = g.getBoundingClientRect();
+  const c0 = g.children[0];
+  const cellW = c0.offsetWidth + 3, cellH = c0.offsetHeight + 3; // gap 3px
+  const anchorC = cellCenter(g, ship.cells[0]);
+  const grabDX = (e.clientX - gr.left) - anchorC.x;
+  const grabDY = (e.clientY - gr.top)  - anchorC.y;
+  const origLeft = parseFloat(ov.style.left), origTop = parseFloat(ov.style.top);
+  let moved = false, candidate = null;
+  const t0 = Date.now();
+  drag = {idx};
+  try{ ov.setPointerCapture(e.pointerId); }catch(err){}
+  ov.classList.add('dragging');
+
+  function preview(cells, valid){
+    g.querySelectorAll('.cell.preview-ok, .cell.preview-bad')
+      .forEach(c => c.classList.remove('preview-ok','preview-bad'));
+    if(cells) cells.forEach(c => g.children[c].classList.add(valid ? 'preview-ok' : 'preview-bad'));
+  }
+  function onMove(ev){
+    const dx = ev.clientX - e.clientX, dy = ev.clientY - e.clientY;
+    if(!moved && Math.abs(dx) + Math.abs(dy) < 10) return;
+    moved = true;
+    ov.style.left = (origLeft + dx) + 'px';
+    ov.style.top  = (origTop  + dy) + 'px';
+    const gx = (ev.clientX - gr.left) - grabDX;
+    const gy = (ev.clientY - gr.top)  - grabDY;
+    const col = Math.round((gx - cellW/2) / cellW);
+    const row = Math.round((gy - cellH/2) / cellH);
+    candidate = cellsFor(ship.size, row*GRID + col, ship.horiz);
+    const valid = candidate && canPlace(candidate, idx);
+    preview(candidate, !!valid);
+  }
+  function cleanup(){
+    ov.removeEventListener('pointermove', onMove);
+    ov.removeEventListener('pointerup', onUp);
+    ov.removeEventListener('pointercancel', onCancel);
+    ov.classList.remove('dragging');
+    preview(null, false);
+    drag = null;
+  }
+  function onUp(){
+    cleanup();
+    if(!moved && Date.now() - t0 < 600){
+      rotateShip(idx);                                   // tap = ruota
+    } else if(candidate && canPlace(candidate, idx)){
+      ship.cells = candidate;
+      renderMyGrid();
+      setStatus(`✅ ${ship.name} posizionata.`);
+    } else if(moved){
+      renderMyGrid();                                    // ripristina l'ultima posizione valida
+      flashShip(idx);
+      setStatus('⚠️ Posizione non valida: fuori griglia, sovrapposta o adiacente a un\u2019altra nave.');
+    }
+  }
+  function onCancel(){
+    cleanup();
+    renderMyGrid();
+  }
+  ov.addEventListener('pointermove', onMove);
+  ov.addEventListener('pointerup', onUp);
+  ov.addEventListener('pointercancel', onCancel);
+}
+
+function rotateShip(idx){
+  const s = placement.ships[idx];
+  const newHoriz = !s.horiz;
+  const r0 = Math.floor(s.cells[0]/GRID), q0 = s.cells[0]%GRID;
+  const cands = [];
+  // prova prima a mantenere la cella di ancoraggio, poi slitta verso il centro
+  const limit = newHoriz ? GRID - s.size : GRID - s.size;
+  const fixed = newHoriz ? r0 : q0;
+  const start = Math.min(Math.max(newHoriz ? q0 : r0, 0), limit);
+  for(let off=0; off<GRID; off++){
+    const v = start + (off%2===0 ? off/2 : -(off+1)/2);
+    if(v >= 0 && v <= limit) cands.push(newHoriz ? (fixed*GRID + v) : (v*GRID + fixed));
+  }
+  for(const a of cands){
+    const cells = cellsFor(s.size, a, newHoriz);
+    if(cells && canPlace(cells, idx)){
+      s.cells = cells; s.horiz = newHoriz;
+      renderMyGrid();
+      setStatus(`🔄 ${s.name} ruotata.`);
+      return;
+    }
+  }
+  flashShip(idx);
+  setStatus('⚠️ Non c\u2019è spazio per ruotare in questa posizione.');
+}
+
+function flashShip(idx){
+  const ov = document.querySelector(`#myGrid .ship-overlay[data-idx="${idx}"]`);
+  if(!ov) return;
+  ov.classList.add('flash-invalid');
+  setTimeout(() => ov.classList.remove('flash-invalid'), 1300);
 }
 
 $('btnRotate').onclick = () => {
-  placement.horiz = !placement.horiz;
-  $('btnRotate').textContent = placement.horiz ? '🔄 Ruota (orizzontale)' : '🔄 Ruota (verticale)';
-  if(placement.sel) setStatus(`Piazzamento: ${placement.sel.name} — ${placement.horiz?'orizzontale':'verticale'}`);
+  if(placement.selIdx >= 0) rotateShip(placement.selIdx);
+};
+$('btnRandom').onclick = () => {
+  placement.ships = randomLayout();
+  placement.selIdx = -1;
+  buildShipList();
+  renderMyGrid();
+  setStatus('🎲 Flotta disposta casualmente.');
 };
 $('btnResetPl').onclick = () => {
-  placement.ships = [];
-  document.querySelectorAll('.shipbtn').forEach(b => { b.classList.remove('done','selected'); });
-  placement.sel = null;
+  placement.ships = initialLayout();
+  placement.selIdx = -1;
+  buildShipList();
   renderMyGrid();
-  $('btnReady').disabled = true;
-  setStatus('Posiziona le tue navi');
+  setStatus('Flotta riportata alla disposizione iniziale.');
 };
-
-function tryPlace(i){
-  if(!placement.sel) return;
-  const {size} = placement.sel;
-  const cells = [];
-  for(let k=0;k<size;k++){
-    const c = placement.horiz ? i + k : i + k*GRID;
-    if(placement.horiz && Math.floor(i/10) !== Math.floor(c/10)) return setStatus('⚠️ Esce dalla griglia: riposiziona.', '');
-    if(c < 0 || c >= 100) return setStatus('⚠️ Esce dalla griglia: riposiziona.', '');
-    cells.push(c);
-  }
-  for(const s of placement.ships)
-    for(const c of s.cells)
-      for(const cc of cells)
-        if(Math.abs((c%10)-(cc%10))<=1 && Math.abs(Math.floor(c/10)-Math.floor(cc/10))<=1)
-          return setStatus('⚠️ Le navi non si toccano (nemmeno in diagonale).', '');
-  placement.ships.push({name: placement.sel.name, size, cells});
-  placement.sel.btn.classList.add('done');
-  placement.sel.btn.classList.remove('selected');
-  placement.sel = null;
-  renderMyGrid();
-  const left = FLEET_DEF.reduce((a,d)=>a+d.qty,0) - placement.ships.length;
-  if(left === 0){
-    $('btnReady').disabled = false;
-    setStatus('✅ Flotta pronta! Premi PRONTO quando sei sicuro.');
-  } else {
-    setStatus(`Piazzate ${placement.ships.length}/6 — ne restano ${left}`);
-  }
-}
 
 $('btnReady').onclick = async () => {
   if(placement.ships.length === 0) return;
   myReadySent = true;
   $('btnReady').disabled = true;
   $('btnReady').textContent = '⏳ In attesa dell\u2019avversario…';
-  myShips = placement.ships.map(s => ({...s}));
+  myShips = placement.ships.map(({name, size, cells}) => ({name, size, cells}));
   const payload = await encryptJSON(myShips);
   send({type:'ready', payload});
   phase = 'waiting';
@@ -534,8 +696,10 @@ function beginBattle(first){
   turn = first;
   $('waitEnemy').style.display = 'none';
   hide('btnReady');
+  layerOf($('myGrid'),'ships').classList.remove('interactive');
+  document.querySelectorAll('#myGrid .ship-overlay').forEach(o => o.classList.remove('selected'));
   document.querySelectorAll('.shipbtn').forEach(b => b.disabled = true);
-  $('btnRotate').disabled = true; $('btnResetPl').disabled = true;
+  $('btnRotate').disabled = true; $('btnResetPl').disabled = true; $('btnRandom').disabled = true;
   renderMyGrid(); renderEnemyGrid();
   updateTurnUI();
 }
@@ -654,10 +818,9 @@ function maybeRematch(){
   turn = null; winner = null;
   $('btnRematch').classList.add('hidden');
   $('btnRematch').textContent = '🔁 Rivincita';
-  $('btnRotate').disabled = false; $('btnResetPl').disabled = false;
+  $('btnRotate').disabled = false; $('btnResetPl').disabled = false; $('btnRandom').disabled = false;
   placement.ships = [];
-  document.querySelectorAll('.shipbtn').forEach(b => b.classList.remove('done','selected'));
-  placement.sel = null;
+  placement.selIdx = -1;
   phase = 'placing';
   startPlacement();
 }
@@ -668,8 +831,16 @@ function makeGrid(el, enemy){
   for(let i=0;i<100;i++){
     const c = document.createElement('div');
     c.className = 'cell'; c.dataset.i = i;
+    if(!enemy && i % GRID === 0){
+      const rn = document.createElement('span');
+      rn.className = 'rown';
+      rn.textContent = (Math.floor(i/GRID)+1);
+      c.appendChild(rn);
+    }
     if(enemy){ c.classList.add('enemy'); c.onclick = () => fireAt(i); }
-    else c.onclick = () => { if(phase==='placing') tryPlace(i); };
+    else c.onclick = () => {
+      if(phase === 'placing'){ placement.selIdx = -1; selectShipVisual(); buildShipList(); }
+    };
     el.appendChild(c);
   }
   const co = document.createElement('div'); co.className = 'coord';
@@ -724,48 +895,48 @@ function fireAt(cell){
 /* ================== GRAFICA NAVI (SVG) ================== */
 function shipSVG(name){
   if(name === 'Portaerei'){
-    return `<svg viewBox="0 0 120 26" preserveAspectRatio="none">
-      <path d="M8 4 H100 Q114 8 116 13 Q114 18 100 22 H8 Q4 18 4 13 Q4 8 8 4 Z" fill="#4a5a66" stroke="#22303a" stroke-width="1.5"/>
-      <rect x="14" y="6" width="88" height="14" rx="2" fill="#5e707c"/>
-      <rect x="12" y="8" width="92" height="2.4" fill="#39464f" opacity=".85"/>
-      <rect x="12" y="15.6" width="92" height="2.4" fill="#39464f" opacity=".85"/>
-      <line x1="14" y1="13" x2="104" y2="13" stroke="#d8e4ec" stroke-width="1.1" stroke-dasharray="6 4" opacity=".85"/>
-      <rect x="58" y="4.5" width="11" height="17" rx="2.5" fill="#2e3a44"/>
-      <rect x="60.5" y="8.5" width="6" height="3" rx="1" fill="#8fa2b0"/>
-      <rect x="60.5" y="14.5" width="6" height="3" rx="1" fill="#8fa2b0"/>
-      <circle cx="28" cy="10.5" r="1.6" fill="#c9d6de"/>
-      <circle cx="42" cy="15.5" r="1.6" fill="#c9d6de"/>
-      <path d="M100 8.5 l9 4.5 -9 4.5 z" fill="#c9d6de"/>
-      <text x="50" y="17.5" font-size="7" fill="#d8e4ec" font-weight="bold" opacity=".8">78</text>
+    return `<svg viewBox="4 3 112 20.5" preserveAspectRatio="none">
+      <path d="M8 4 H100 Q114 8 116 13 Q114 18 100 22 H8 Q4 18 4 13 Q4 8 8 4 Z" fill="#6e8296" stroke="#141c24" stroke-width="2"/>
+      <rect x="14" y="6" width="88" height="14" rx="2" fill="#879bb0"/>
+      <rect x="12" y="8" width="92" height="2.4" fill="#435362"/>
+      <rect x="12" y="15.6" width="92" height="2.4" fill="#435362"/>
+      <line x1="14" y1="13" x2="104" y2="13" stroke="#eef4f9" stroke-width="1.2" stroke-dasharray="6 4" opacity=".95"/>
+      <rect x="58" y="4.5" width="11" height="17" rx="2.5" fill="#3a4754"/>
+      <rect x="60.5" y="8.5" width="6" height="3" rx="1" fill="#d8e4ec"/>
+      <rect x="60.5" y="14.5" width="6" height="3" rx="1" fill="#d8e4ec"/>
+      <circle cx="28" cy="10.5" r="1.6" fill="#eef4f9"/>
+      <circle cx="42" cy="15.5" r="1.6" fill="#eef4f9"/>
+      <path d="M100 8.5 l9 4.5 -9 4.5 z" fill="#f2f7fa"/>
+      <text x="50" y="17.5" font-size="7" fill="#1d2933" font-weight="bold" opacity=".9">78</text>
     </svg>`;
   }
   if(name === 'Incrociatore'){
-    return `<svg viewBox="0 0 90 24" preserveAspectRatio="none">
-      <path d="M6 4.5 H72 Q85 8 87 12 Q85 16 72 19.5 H6 Q3 16 3 12 Q3 8 6 4.5 Z" fill="#46545f" stroke="#1f2b33" stroke-width="1.4"/>
-      <rect x="10" y="7.5" width="17" height="9" rx="2" fill="#5e707c"/>
-      <circle cx="16" cy="12" r="3.1" fill="#2c3840"/>
-      <rect x="18.5" y="11.3" width="7" height="1.4" rx=".7" fill="#8fa2b0"/>
-      <rect x="36" y="6" width="20" height="12" rx="3" fill="#3a4750"/>
-      <rect x="41" y="8.6" width="5.5" height="6.8" rx="1.5" fill="#26313a"/>
-      <rect x="42.2" y="4.8" width="3" height="2" rx="1" fill="#8fa2b0"/>
-      <circle cx="70" cy="12" r="3.4" fill="#2c3840"/>
-      <rect x="72.6" y="11.3" width="7.5" height="1.4" rx=".7" fill="#8fa2b0"/>
-      <path d="M76 7.5 l8.5 4.5 -8.5 4.5 z" fill="#c9d6de"/>
-      <line x1="8" y1="12" x2="78" y2="12" stroke="#7b8f9c" stroke-width=".7" opacity=".5"/>
+    return `<svg viewBox="3 4 84 16.5" preserveAspectRatio="none">
+      <path d="M6 4.5 H72 Q85 8 87 12 Q85 16 72 19.5 H6 Q3 16 3 12 Q3 8 6 4.5 Z" fill="#64788c" stroke="#131b23" stroke-width="1.8"/>
+      <rect x="10" y="7.5" width="17" height="9" rx="2" fill="#7d91a5"/>
+      <circle cx="16" cy="12" r="3.1" fill="#2e3b46"/>
+      <rect x="18.5" y="11.3" width="7" height="1.4" rx=".7" fill="#c7d3dd"/>
+      <rect x="36" y="6" width="20" height="12" rx="3" fill="#4d5e6c"/>
+      <rect x="41" y="8.6" width="5.5" height="6.8" rx="1.5" fill="#232f39"/>
+      <rect x="42.2" y="4.8" width="3" height="2" rx="1" fill="#c7d3dd"/>
+      <circle cx="70" cy="12" r="3.4" fill="#2e3b46"/>
+      <rect x="72.6" y="11.3" width="7.5" height="1.4" rx=".7" fill="#c7d3dd"/>
+      <path d="M76 7.5 l8.5 4.5 -8.5 4.5 z" fill="#eef4f8"/>
+      <line x1="8" y1="12" x2="78" y2="12" stroke="#95a9bb" stroke-width=".7" opacity=".6"/>
     </svg>`;
   }
   /* Sottomarino */
-  return `<svg viewBox="0 0 60 24" preserveAspectRatio="none">
-    <rect x="3" y="8" width="44" height="9.5" rx="4.7" fill="#3d4a52" stroke="#1c262d" stroke-width="1.3"/>
-    <ellipse cx="48" cy="12.7" rx="9" ry="4.7" fill="#46545f" stroke="#1c262d" stroke-width="1.2"/>
-    <rect x="21" y="3.5" width="10" height="5.5" rx="1.6" fill="#2c3840"/>
-    <line x1="28" y1="3.5" x2="33" y2="1.5" stroke="#8fa2b0" stroke-width="1.4"/>
-    <circle cx="33" cy="1.5" r="1" fill="#8fa2b0"/>
-    <circle cx="9" cy="12.7" r="1.5" fill="#9fc6e8" opacity=".85"/>
-    <circle cx="14.5" cy="12.7" r="1.5" fill="#9fc6e8" opacity=".85"/>
-    <circle cx="38" cy="12.7" r="1.5" fill="#9fc6e8" opacity=".85"/>
-    <line x1="4" y1="16.4" x2="45" y2="16.4" stroke="#26313a" stroke-width="1" opacity=".7"/>
-    <path d="M51 9.5 l5.5 3.2 -5.5 3.2 z" fill="#c9d6de"/>
+  return `<svg viewBox="3 0.5 54 18" preserveAspectRatio="none">
+    <rect x="3" y="8" width="44" height="9.5" rx="4.7" fill="#5d7183" stroke="#121a21" stroke-width="1.6"/>
+    <ellipse cx="48" cy="12.7" rx="9" ry="4.7" fill="#69809a" stroke="#121a21" stroke-width="1.5"/>
+    <rect x="21" y="3.5" width="10" height="5.5" rx="1.6" fill="#3c4b58"/>
+    <line x1="28" y1="3.5" x2="33" y2="1.5" stroke="#d8e4ec" stroke-width="1.6"/>
+    <circle cx="33" cy="1.5" r="1" fill="#d8e4ec"/>
+    <circle cx="9" cy="12.7" r="1.5" fill="#cfe6f7" opacity=".95"/>
+    <circle cx="14.5" cy="12.7" r="1.5" fill="#cfe6f7" opacity=".95"/>
+    <circle cx="38" cy="12.7" r="1.5" fill="#cfe6f7" opacity=".95"/>
+    <line x1="4" y1="16.4" x2="45" y2="16.4" stroke="#2b3641" stroke-width="1" opacity=".8"/>
+    <path d="M51 9.5 l5.5 3.2 -5.5 3.2 z" fill="#eef4f8"/>
   </svg>`;
 }
 
@@ -781,28 +952,32 @@ function layerOf(gridEl, cls){
 }
 function redrawOverlays(){
   const mine = myShips.length ? myShips : placement.ships;
-  drawShipOverlays($('myGrid'), mine, []);
+  drawShipOverlays($('myGrid'), mine, [], phase === 'placing');
   if(enemyFleet && (phase === 'battle' || phase === 'over')){
     const sunk = enemyFleet.filter(s => s.cells.every(c => enemyShots[c] === 'hit'));
-    drawShipOverlays($('enGrid'), sunk, sunk);   // solo relitti delle navi affondate
+    drawShipOverlays($('enGrid'), sunk, sunk, false);   // solo relitti delle navi affondate
   }
 }
-function drawShipOverlays(gridEl, ships, wreckShips){
+function drawShipOverlays(gridEl, ships, wreckShips, withIdx){
   const layer = layerOf(gridEl, 'ships');
   layer.innerHTML = '';
-  ships.forEach(s => {
+  ships.forEach((s, i) => {
     if(sinkingShips.some(x => x.ship === s)) return;
-    layer.appendChild(makeShipOverlay(gridEl, s, wreckShips.includes(s) ? 'wreck' : ''));
+    const ov = makeShipOverlay(gridEl, s, wreckShips.includes(s) ? 'wreck' : '', withIdx ? i : null);
+    if(ov) layer.appendChild(ov);
   });
 }
-function makeShipOverlay(gridEl, s, extraClass){
+function makeShipOverlay(gridEl, s, extraClass, idx){
   const first = gridEl.children[s.cells[0]], last = gridEl.children[s.cells[s.cells.length-1]];
   if(!first || !last) return null;
-  const x = first.offsetLeft, y = first.offsetTop;
-  const w = last.offsetLeft + last.offsetWidth - x, h = first.offsetHeight;
   const horiz = Math.floor(s.cells[0]/GRID) === Math.floor(s.cells[s.cells.length-1]/GRID);
+  const x = first.offsetLeft, y = first.offsetTop;
+  // estensione corretta per orientamento: l'overlay deve coprire ESATTAMENTE l'unione delle celle
+  const w = horiz ? (last.offsetLeft + last.offsetWidth - x) : first.offsetWidth;
+  const h = horiz ? first.offsetHeight : (last.offsetTop + last.offsetHeight - y);
   const d = document.createElement('div');
   d.className = 'ship-overlay' + (extraClass ? ' ' + extraClass : '');
+  if(idx !== null && idx !== undefined) d.dataset.idx = idx;
   d.style.left = x + 'px'; d.style.top = y + 'px'; d.style.width = w + 'px'; d.style.height = h + 'px';
   d.innerHTML = shipSVG(s.name);
   const svg = d.querySelector('svg');
